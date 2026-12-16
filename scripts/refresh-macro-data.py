@@ -3,14 +3,13 @@ import concurrent.futures
 import csv
 import datetime as dt
 import io
-import http.client
 import json
 import math
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
-import urllib.request
 
 IDS = ('DGS10', 'FEDFUNDS', 'UNRATE', 'CPIAUCSL', 'T10Y3M', 'BAMLH0A0HYM2', 'T10YIE', 'DFII10')
 HISTORY = {'T10Y3M', 'T10YIE', 'DFII10'}
@@ -20,9 +19,15 @@ MAX_BYTES = 16 * 1024 * 1024
 
 
 def download(url):
-    request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (FinanceLab data refresh)'})
-    with urllib.request.urlopen(request, timeout=14) as response:
-        data = response.read(MAX_BYTES + 1)
+    result = subprocess.run(
+        ['curl', '--fail', '--silent', '--show-error', '--location',
+         '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '8', '--max-time', '20',
+         '--max-filesize', str(MAX_BYTES), url],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=23,
+    )
+    if result.returncode:
+        raise OSError(result.stderr.decode('utf-8', errors='replace').strip())
+    data = result.stdout
     if len(data) > MAX_BYTES:
         raise ValueError('provider response too large')
     return data.decode('utf-8-sig')
@@ -84,12 +89,13 @@ def fetch_series(series_id, previous=()):
     # Re-fetch an overlap for revisions while keeping the old HMM history.
     start = min(today_floor, previous[-1][0]) if previous else START
     graph = f'{SOURCE}/graph/fredgraph.csv?id={series_id}&cosd={start}'
+    full_graph = f'{SOURCE}/graph/fredgraph.csv?id={series_id}'
     alfred = f'https://alfred.stlouisfed.org/graph/alfredgraph.csv?id={series_id}'
     table = f'{SOURCE}/data/{series_id}.txt'
     last = None
     for i, (url, parse, method) in enumerate(
-        ((graph, parse_csv, 'FRED CSV'), (alfred, parse_alfred, 'ALFRED CSV'),
-         (table, parse_table, 'FRED data table'), (graph, parse_csv, 'FRED CSV retry'))
+        ((graph, parse_csv, 'FRED CSV'), (full_graph, parse_csv, 'FRED full CSV'),
+         (alfred, parse_alfred, 'ALFRED CSV'), (table, parse_table, 'FRED data table'))
     ):
         if i == 3:
             time.sleep(1)
@@ -111,7 +117,7 @@ def fetch_series(series_id, previous=()):
                 rows = rows[-16:] if series_id == 'CPIAUCSL' else rows[-3:]
             print(f'{series_id}: {method}, latest {rows[-1][0]}', flush=True)
             return rows
-        except (OSError, ValueError, csv.Error, http.client.HTTPException) as exc:
+        except (OSError, ValueError, csv.Error, subprocess.TimeoutExpired) as exc:
             last = exc
             print(f'{series_id}: {method} failed: {exc}', file=sys.stderr, flush=True)
     raise RuntimeError(f'{series_id}: all Federal Reserve endpoints failed: {last}')
